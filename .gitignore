@@ -1,0 +1,17 @@
+# private cat photos (only the cropped ones in photos/ are public)
+/Tor/
+/Hela/
+/Masya/
+/Murmyshka/
+/Senya/
+
+# build output and local environments
+.venv*/
+build/
+dist/
+exports/
+*.spec
+__pycache__/
+
+# cutter previews
+_preview.png
