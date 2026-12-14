@@ -45,10 +45,15 @@ CATS = {
         "anim_size": {"idle": 1.0, "walk": 2.01, "stretch": 1.41, "liedown": 1.14, "dragged": 1.15,
                       "sleep": 1.08, "groom": 1.07, "run": 1.58, "pounce": 1.46, "scratch": 1.16,
                       "play": 1.12, "hiss": 0.98, "box": 1.30},
-        # personality: aloof (starts fights only from her own menu, often ignores Tor, wins more)
+        # personality: aloof towards Tor (starts fights only from her own menu, often ignores him, wins more)
+        # and a huntress / playful chaser: plays with the ball and pounces more, sleeps less, bats the ball
+        # more often per session (play_bats), steals the ball from Tor while he plays (steals = chance per
+        # second while she is free), ambushes him (ambush_every = mean seconds between ambushes while both
+        # are free and in range; 0 = never). An ambush is not a fight: only Tor starts those.
         "fight_start": 0.0, "avoid": 0.4, "win": 0.65,
-        "meet_start": 0.2, "meet_accept": 0.7, "sleep_scale": 1.0,
-        "weights": {}, "fight_label": "Start a fight",
+        "meet_start": 0.2, "meet_accept": 0.7, "sleep_scale": 0.8,
+        "weights": {"idle": 1, "liedown": 1, "groom": 1, "play": 5, "pounce": 6, "come": 5},
+        "play_bats": (3, 7), "steals": 0.02, "ambush_every": 60, "fight_label": "Start a fight",
     },
 }
 
@@ -138,10 +143,26 @@ CLOUD_TICKS = 3               # ticks per cloud frame
 CLOUD_JITTER = 5              # px left-right shake
 CLOUD_HEIGHT = 175            # px height of the dust cloud
 SMUG_TIME = 2.5               # winner sits this long, then grooms
-SOCIAL_COOLDOWN = 40          # seconds after Hela ignored somebody
+SOCIAL_COOLDOWN = 40          # seconds after Hela ignored somebody / an ambush (shared by meets, fights, ambushes)
 AVOID_RUN_DIST = 500
 FIGHT_FAILSAFE = 60           # seconds a cat may stay in one fight state
 FIGHT_STATES = ("fight_wait", "fight_pose", "fight_smug", "fight_cloud")
+
+# ambush (cat with "ambush_every"): creep up, crouch (pounce frames 0-1), leap to a spot next to the
+# victim, who yelps and runs a bit. Ball steal (cat with "steals"): takes the ball from a playing cat.
+STALK_SPEED = 1.5             # px per tick while creeping
+AMBUSH_MIN_DIST = 120         # cats must be this far apart (and at most AMBUSH_MAX_DIST) to start one
+AMBUSH_MAX_DIST = 600
+AMBUSH_LEAP = 220             # the creeping cat crouches when this close
+AMBUSH_LEAP_MAX = 400         # longest leap
+AMBUSH_HOLD = 1.6             # seconds of crouching
+AMBUSH_GAP = 0.35             # landing gap, in (w1+w2) units (like FIGHT_GAP)
+AMBUSH_RUN_DIST = 250         # the victim runs this far
+AMBUSH_GROOM = 0.5            # chance the ambusher grooms afterwards (else sits)
+AMBUSH_TIMEOUT = 40           # seconds: an ambush is always dropped after this
+AMBUSH_TEXT = "!"
+STEAL_TEXT = "hmph!"
+STEAL_COOLDOWN = 60           # seconds between steals
 
 PLACEHOLDER_SIZE = (120, 100)
 
@@ -469,6 +490,9 @@ class Brain:
         self.kicked = False
         self.seq = []
         self.si = 0
+        self.pounce_end = "idle"                 # state after a pounce (an ambush may end in "groom")
+        self.stalk_phase = "creep"
+        self.pt = 0
         self.set_state("idle")
 
     @property
@@ -500,12 +524,15 @@ class Brain:
                 "land": "dragged", "getup": "dragged", "groom": "groom", "pounce": "pounce",
                 "scratch": "scratch", "play_go": "run", "play_bat": "play",
                 "meet_wait": "idle", "meet_love": "idle", "fight_wait": "idle",
-                "fight_pose": "hiss", "fight_smug": "idle", "fight_cloud": "idle"}[state]
+                "fight_pose": "hiss", "fight_smug": "idle", "fight_cloud": "idle",
+                "stalk": "walk"}[state]
 
     def set_state(self, state, **kw):
         if self.state in PLAY_STATES and state not in PLAY_STATES:
             if self.ball.owner is self:
                 self.ball.owner = None
+        if state != "pounce":
+            self.pounce_end = "idle"
         self.state = state
         self.t = 0
         self.sub = 0
@@ -545,6 +572,9 @@ class Brain:
             self.kicked = False
         elif state == "play_go":
             self.until = PLAY_TIMEOUT * FPS
+        elif state == "stalk":
+            self.stalk_phase = "creep"
+            self.pt = 0
 
     def _advance(self, loop):
         """Advance the frame counter. Returns True when a once-anim finished."""
@@ -616,15 +646,16 @@ class Brain:
     def play_now(self):
         b = self.ball
         if b is None or self.busy() or self.fighting:
-            return
-        if b.owner not in (None, self):
-            return
+            return False
+        if b.owner not in (None, self) or b.held:
+            return False
         if not b.active:
             lo, hi = self.left + 100, self.right - 100
             b.spawn(self.rng.uniform(lo, hi), self.bottom_floor - 250)
         b.owner = self
-        self.play_left = self.rng.randint(*PLAY_BATS)
+        self.play_left = self.rng.randint(*self.cfg.get("play_bats", PLAY_BATS))
         self.set_state("play_go")
+        return True
 
     def groom_now(self):
         self.set_state("groom")
@@ -643,12 +674,15 @@ class Brain:
             POUNCE_MIN < abs(mx - self.x) <= POUNCE_RANGE
 
     def pounce_now(self):
-        mx = self.mouse[0] if self.mouse else self.x + 100 * self.facing
-        self.face(mx)
+        self.start_leap(self.mouse[0] if self.mouse else self.x + 100 * self.facing, POUNCE_RANGE)
+
+    def start_leap(self, tx, max_dist):
+        """Leap (pounce animation) towards tx, at most max_dist px."""
+        self.face(tx)
         n = self.sp.count("pounce")
         ls, le = (2, n - 2) if n >= 5 else (0, n - 1)
         self.leap = (ls, le)
-        dist = min(abs(mx - self.x), POUNCE_RANGE)
+        dist = min(abs(tx - self.x), max_dist)
         self.pstep = dist / ((le - ls + 1) * FRAME_TICKS["pounce"])
         self.set_state("pounce")
 
@@ -756,7 +790,9 @@ class Brain:
             if ls <= self.frame <= le:
                 self.x = self.clamp_x(self.x + self.pstep * self.facing)
             if self._advance(False):
-                self.set_state("idle")
+                self.set_state(self.pounce_end)
+        elif s == "stalk":
+            self._update_stalk()
         elif s == "scratch":
             self.sub += 1
             if self.sub >= FRAME_TICKS["scratch"]:
@@ -796,6 +832,28 @@ class Brain:
             self._update_play_go()
         elif s == "play_bat":
             self._update_play_bat()
+
+    def _update_stalk(self):
+        """Ambush stalking: creep towards the victim, then crouch (pounce frames 0-1) until the world lets her leap."""
+        m = self.world.ambush
+        if m is None or m["a"] is not self or self.t >= AMBUSH_TIMEOUT * FPS:
+            self.set_state("idle")
+            return
+        v = m["v"]
+        self.face(v.x)
+        if self.stalk_phase == "creep":
+            self._advance(True)
+            d = v.x - self.x
+            if abs(d) > AMBUSH_LEAP:
+                self.x = self.clamp_x(self.x + (STALK_SPEED if d > 0 else -STALK_SPEED))
+            else:
+                self.stalk_phase = "crouch"
+                self.anim, self.frame, self.sub, self.pt = "pounce", 0, 0, 0
+        else:
+            self.pt += 1
+            self.frame = min((self.pt // FRAME_TICKS["pounce"]) % 2, self.sp.count("pounce") - 1)
+            if self.pt >= AMBUSH_HOLD * FPS:
+                self.world.ambush_leap()
 
     def _update_play_go(self):
         b = self.ball
@@ -896,7 +954,9 @@ class World:
         self.fight = None
         self.fight_cd = int(rng.uniform(*FIGHT_COOLDOWN) * FPS) // 2   # first fight a bit sooner
         self.social_cd = 0
-        self.stats = {"fights": 0, "cancelled": 0, "avoid": 0, "meets": 0}
+        self.steal_cd = 0
+        self.ambush = None          # {"a": ambusher, "v": victim, "phase": "stalk" | "leap", "t": ticks}
+        self.stats = {"fights": 0, "cancelled": 0, "avoid": 0, "meets": 0, "ambushes": 0, "steals": 0}
         self.cats = [Brain(k, CATS[k], sp, self) for k, sp in cat_sprites]
 
     def live(self):
@@ -916,10 +976,19 @@ class World:
             self.fight_cd -= 1
         if self.social_cd:
             self.social_cd -= 1
+        if self.steal_cd:
+            self.steal_cd -= 1
+        if self.ambush and len(live) != 2:
+            self.ambush = None
         if self.fight:
             self._update_fight()
         elif len(live) == 2:
             a, b = live
+            if self.ambush:
+                self._update_ambush()
+                return
+            if self._try_ambush(a, b) or self._try_steal_ball(a, b):
+                return
             if not self.social_cd and a.state == "idle" and b.state == "idle" \
                     and abs(a.x - b.x) <= MEET_MAX_DIST:
                 if not self.fight_cd and abs(a.x - b.x) <= FIGHT_MAX_DIST:
@@ -933,6 +1002,105 @@ class World:
             elif self.rng.random() < JOIN_CHANCE:
                 self.join_sleeper(a, b)
                 self.join_sleeper(b, a)
+
+    # -- ambush (a cat with "ambush_every") and ball steal ("steals"): not fights, only Tor starts those
+    def _try_ambush(self, a, b):
+        if self.social_cd:
+            return False
+        dist = abs(a.x - b.x)
+        if dist < AMBUSH_MIN_DIST or dist > AMBUSH_MAX_DIST:
+            return False
+        for c, o in ((a, b), (b, a)):
+            every = c.cfg.get("ambush_every", 0)
+            if every and self.rng.random() < 1.0 / (every * FPS) and self.start_ambush(c, o):
+                return True
+        return False
+
+    def start_ambush(self, a, v):
+        if self.fight or self.ambush:
+            return False
+        if a.state not in self.FREE_FOR_FIGHT or v.state not in self.FREE_FOR_FIGHT or a.partner or v.partner:
+            return False
+        a.come_timer = 0
+        self.ambush = {"a": a, "v": v, "phase": "stalk", "t": 0}
+        a.set_state("stalk")
+        return True
+
+    def ambush_leap(self):
+        """Called by the stalking cat when the crouch is over: leap to a spot next to the victim, who yelps."""
+        a, v = self.ambush["a"], self.ambush["v"]
+        side = 1 if v.x >= a.x else -1
+        gap = (a.sp.w + v.sp.w) * AMBUSH_GAP
+        spot = a.x if abs(v.x - a.x) <= gap else v.x - side * gap
+        if v.state == "walk":
+            v.arrive = "idle"
+            v.set_state("idle")
+        v.facing = -side
+        v.say(AMBUSH_TEXT, 2.0)
+        a.start_leap(spot, AMBUSH_LEAP_MAX)
+        a.pounce_end = "groom" if self.rng.random() < AMBUSH_GROOM else "idle"
+        self.ambush["phase"] = "leap"
+
+    def _update_ambush(self):
+        m = self.ambush
+        a, v = m["a"], m["v"]
+        m["t"] += 1
+        if m["phase"] == "stalk":
+            if a.state != "stalk" or v.state not in self.FREE_FOR_FIGHT or m["t"] > AMBUSH_TIMEOUT * FPS:
+                self._end_ambush()
+        elif a.state == "pounce":
+            if m["t"] > AMBUSH_TIMEOUT * FPS:
+                self._end_ambush()
+        else:
+            if a.state in ("idle", "groom"):
+                self._ambush_landed()
+            self._end_ambush()
+
+    def _ambush_landed(self):
+        a, v = self.ambush["a"], self.ambush["v"]
+        side = 1 if v.x >= a.x else -1
+        min_gap = (a.sp.w + v.sp.w) * AMBUSH_GAP * 0.8
+        if abs(v.x - a.x) < min_gap:
+            a.x = a.clamp_x(v.x - side * min_gap)
+        a.facing = side
+        self.stats["ambushes"] += 1
+        if v.state in self.FREE_FOR_FIGHT:
+            v.say(AMBUSH_TEXT, 2.0)
+            v.walk_to(v.x + side * AMBUSH_RUN_DIST, COME_SPEED, "idle")
+
+    def _end_ambush(self):
+        m = self.ambush
+        if not m:
+            return
+        if m["a"].state == "stalk":
+            m["a"].set_state("idle")
+        self.ambush = None
+        self.social_cd = int(SOCIAL_COOLDOWN * FPS)
+
+    def _try_steal_ball(self, a, b):
+        ball = self.ball
+        if self.steal_cd or ball is None or not ball.active or ball.held:
+            return False
+        for c, o in ((a, b), (b, a)):
+            steals = c.cfg.get("steals", 0)
+            if steals and ball.owner is o and o.state in PLAY_STATES and c.state in ("idle", "walk") \
+                    and not c.partner and self.rng.random() < steals / FPS and self.steal_ball(c, o):
+                return True
+        return False
+
+    def steal_ball(self, c, o):
+        """`c` takes the ball from `o` (who was playing): o sits and grumbles; c runs to the ball and plays."""
+        ball = self.ball
+        if ball is None or not ball.active or ball.owner is not o or c.state not in ("idle", "walk") or c.partner:
+            return False
+        o.set_state("idle")
+        o.face(c.x)
+        o.say(STEAL_TEXT, 1.5)
+        if not c.play_now():
+            return False
+        self.steal_cd = int(STEAL_COOLDOWN * FPS)
+        self.stats["steals"] += 1
+        return True
 
     # -- meeting
     def start_meet(self, ini, target):
@@ -1183,7 +1351,7 @@ def load_cats(selftest=False):
 
 
 FREE_STATES = ("idle", "walk", "stretch", "groom", "scratch", "sleep", "lying", "liedown", "wake",
-               "pounce", "meet_wait", "meet_love", "play_go", "play_bat", "fight_smug")
+               "pounce", "stalk", "meet_wait", "meet_love", "play_go", "play_bat", "fight_smug")
 NO_PROGRESS_OK = ("sleep", "lying", "drag", "fight_cloud")
 
 
@@ -1306,6 +1474,9 @@ def selftest():
         hela = next(c for c in world.cats if c.key == "hela")
         for c in (tor, hela):
             settle(c)
+        step(2)
+        world.fight_cd = world.social_cd = 10 ** 9    # no natural fights / ambushes until test 6 asks for them
+        base = world.stats["fights"]                  # natural events during the basic run above also count
         cloud_seen = [False]
 
         def watch_cloud(i):
@@ -1319,7 +1490,7 @@ def selftest():
         assert world.fight_from_menu(tor)
         n = run_until_free(world, watch, tick, 3000, watch_cloud, record)
         assert cloud_seen[0] and not world.cloud.active and not any(c.cloud for c in world.cats)
-        assert world.stats["fights"] == 1
+        assert world.stats["fights"] == base + 1, world.stats
         print(f"menu fight (Tor picks): finished after {n} ticks, cloud shown={cloud_seen[0]}")
         # 2) Hela starts it from her menu; Tor always accepts
         for c in (tor, hela):
@@ -1328,7 +1499,7 @@ def selftest():
         cloud_seen[0] = False
         assert world.fight_from_menu(hela)
         n = run_until_free(world, watch, tick, 3000, watch_cloud, record)
-        assert cloud_seen[0] and world.stats["fights"] == 2
+        assert cloud_seen[0] and world.stats["fights"] == base + 2
         print(f"menu fight (Hela starts): finished after {n} ticks")
         # 3) avoid: Hela always ignores Tor
         for c in (tor, hela):
@@ -1387,13 +1558,79 @@ def selftest():
         run_until_free(world, watch, tick, 3000, None, record)
         print(f"natural fight started and finished (stats {world.stats})")
 
+        # 7) ambush: Hela stalks Tor, leaps next to him, he yelps and runs; the shared cooldown starts
+        for c in (tor, hela):
+            settle(c)
+        world.social_cd = 0
+        tor.x, hela.x = 1300.0, 800.0
+        tor.until = 10 ** 9              # Tor stays put (an ambush is dropped when the victim starts doing something else)
+        before = world.stats["ambushes"]
+        assert world.start_ambush(hela, tor)
+        assert world.start_ambush(tor, hela) is False, "a second ambush must be refused"
+        startled, min_gap, ticks = False, 1e9, 0
+        leaped = False
+        while world.ambush and ticks < 3000:
+            step(1)
+            ticks += 1
+            startled |= tor.bubble_text == AMBUSH_TEXT and tor.bubble > 0
+            if hela.state == "pounce":
+                leaped = True
+            if leaped:
+                min_gap = min(min_gap, abs(hela.x - tor.x))
+        assert world.ambush is None and leaped, "ambush never finished"
+        assert world.stats["ambushes"] == before + 1 and startled
+        assert min_gap >= 0.5 * (hela.sp.w + tor.sp.w) * AMBUSH_GAP, f"landed on top of Tor (gap {min_gap:.0f})"
+        assert world.social_cd > 0
+        assert hela.state in ("idle", "groom") and hela.pounce_end == "idle"
+        step(400)
+        assert hela.state != "stalk" and world.fight is None
+        print(f"ambush: finished after {ticks} ticks, min gap {min_gap:.0f}px, Tor startled")
+        # an ambush on a sleeping victim is refused, an interrupted stalk is dropped cleanly
+        for c in (tor, hela):
+            settle(c)
+        tor.sleep_now()
+        assert not world.start_ambush(hela, tor)
+        tor.wake()
+        step(200)
+        for c in (tor, hela):
+            settle(c)
+        tor.until = 10 ** 9
+        tor.x, hela.x = 1300.0, 700.0
+        assert world.start_ambush(hela, tor)
+        step(30)
+        hela.start_drag()
+        hela.y = floor - 100
+        step(3)
+        assert world.ambush is None and hela.state == "drag"
+        hela.drop()
+        step(200)
+        assert hela.state != "stalk"
+        # 8) ball steal: Hela takes the ball from Tor, Tor sits; ownership is cleared afterwards
+        for c in (tor, hela):
+            settle(c)
+        world.steal_cd = 0
+        assert tor.play_now() and world.ball.owner is tor
+        step(5)
+        before = world.stats["steals"]
+        assert world.steal_ball(hela, tor)
+        assert world.ball.owner is hela and tor.state == "idle" and hela.state == "play_go"
+        assert world.stats["steals"] == before + 1 and world.steal_cd > 0
+        for _ in range(3000):
+            step(1)
+            if hela.state not in PLAY_STATES:
+                break
+        assert hela.state not in PLAY_STATES, "Hela never finished playing"
+        step(2)
+        assert world.ball.owner is None, "ball ownership not cleared"
+        print("steal: Hela took the ball from Tor, played, ownership cleared")
+
     for key in seen:
         print(f"{key} states (ticks): {seen[key]}")
         print(f"{key} sequence: " + " > ".join(seq[key][:40]))
     allseen = set().union(*[set(v) for v in seen.values()])
     need = {"play_go", "play_bat", "pounce", "scratch", "groom", "sleep", "drag", "land"}
     if two:
-        need |= {"meet_love", "fight_pose", "fight_cloud", "fight_smug"}
+        need |= {"meet_love", "fight_pose", "fight_cloud", "fight_smug", "stalk"}
     assert need <= allseen, f"never visited: {need - allseen}"
     print(f"ball kicks: {world.ball.kicks}")
     print("SELFTEST OK")
@@ -1401,7 +1638,7 @@ def selftest():
 
 def selftest_long(seeds=10, ticks=20000):
     """Randomised stress run: clicks, drags, play, sleep, hide, fights; the stuck detector watches."""
-    total = {"fights": 0, "cancelled": 0, "avoid": 0, "meets": 0}
+    total = {"fights": 0, "cancelled": 0, "avoid": 0, "meets": 0, "ambushes": 0, "steals": 0}
     for seed in range(seeds):
         world = make_world(seed, True)
         rng = random.Random(1000 + seed)
@@ -1465,6 +1702,11 @@ def selftest_long(seeds=10, ticks=20000):
                     assert not c.cloud or (world.fight and world.fight.phase == "cloud"), (seed, i, "cloud leak")
             if not world.fight:
                 assert not world.cloud.active, (seed, i, "cloud left on")
+            b = world.ball
+            assert b.owner is None or b.owner.state in PLAY_STATES, (seed, i, "ball owner not playing")
+            assert not world.ambush or world.ambush["a"].state in ("stalk", "pounce", "idle", "groom", "drag", "fall", "land"),                 (seed, i, "ambush with a cat in", world.ambush["a"].state)
+            for c in world.cats:
+                assert c.state != "stalk" or (world.ambush and world.ambush["a"] is c), (seed, i, "stalk without ambush")
             try:
                 watch.check(i)
             except AssertionError as e:

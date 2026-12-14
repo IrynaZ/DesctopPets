@@ -97,6 +97,15 @@ fight" (Tor) / "Start a fight" (Hela) starts one at once (Hela may still ignore 
 Dragging or hiding a cat during the approach/face-off/boxing cancels the fight; every fight state has a timeout.
 A sleeping cat is never attacked (Tor waking Hela is not implemented).
 
+Hela is also a huntress / playful chaser (`weights`, `play_bats`, `steals`, `ambush_every`, `sleep_scale` 0.8): she
+plays with the ball and pounces more, bats it 3-7 times per session, and sleeps and grooms less. Two extras (not
+fights, so only Tor still starts those): *ball steal* - while Tor plays and she is idle/walking she may run to the ball
+and take it (`steals` = chance per second, `STEAL_COOLDOWN`), Tor sits and grumbles "hmph!"; *ambush* - when both cats
+are free and 120-600 px apart she creeps up (state `stalk`), crouches (pounce frames 0-1), leaps next to Tor, who yelps
+"!" and runs ~250 px, while she sits or grooms (`AMBUSH_*` constants; shares `SOCIAL_COOLDOWN` with meetings/fights; a
+sleeping Tor is never ambushed). Roughly 4-6 ambushes and 2-4 steals per hour. The web port is
+`js/types/pets/sim.js` of the Advent calendar (numbers in `PETS` in its `js/config.js`).
+
 ## Cut new art
 AI sheets (one horizontal row, transparent background): Tor in `assets/source/anim/`, Hela in
 `assets/source/hela/`, same file names (A1_idle ... A11_play, ball B1_ball.png; poses fallback: Tor
