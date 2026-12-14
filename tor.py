@@ -516,6 +516,7 @@ class Brain:
         self.frame = n - 1 if self.reverse else 0
         if state == "lying":
             self.frame = n - 1
+            self.until = self.secs(LIE_HOLD)   # was unreachable in the elif chain below
         elif state == "fall":
             self.frame = min(2, n - 1)
         elif state == "land":
